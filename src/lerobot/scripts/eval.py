@@ -98,6 +98,8 @@ def rollout(
     seeds: list[int] | None = None,
     return_observations: bool = False,
     render_callback: Callable[[gym.vector.VectorEnv], None] | None = None,
+    policy_lock=None,
+    mem_retriever=None,  # MemRetrieverForEval | None
 ) -> dict:
     """Run a batched policy rollout once through a batch of environments.
 
@@ -138,6 +140,21 @@ def rollout(
     if render_callback is not None:
         render_callback(env)
 
+    # Kick off Mem retrieval in a background thread immediately after env reset.
+    # The retrieval runs on CPU concurrently with batch preprocessing and the first VLM
+    # prefix computation, so the prior is ready with minimal added latency.
+    mem_prior_caches: list[dict] | None = None
+    _mem_future = None
+    if mem_retriever is not None:
+        try:
+            task_descs = env.call("task_description")
+            if isinstance(task_descs, tuple):
+                task_descs = list(task_descs)
+            episode_ids = [f"eval_ep_{i}" for i in range(env.num_envs)]
+            _mem_future = mem_retriever.retrieve_episode_priors_async(task_descs, episode_ids)
+        except Exception as _e:
+            _mem_future = None
+
     all_observations = []
     all_actions = []
     all_rewards = []
@@ -155,18 +172,41 @@ def rollout(
         leave=False,
     )
     check_env_attributes_and_types(env)
+    _mem_chunk_size = getattr(getattr(policy, "config", None), "chunk_size", 50)
     while not np.all(done) and step < max_steps:
         # Numpy array to tensor and changing dictionary keys to LeRobot policy format.
         observation = preprocess_observation(observation)
         if return_observations:
             all_observations.append(deepcopy(observation))
 
+        # Resolve Mem prior (join retrieval thread on first step; already done on later steps).
+        if _mem_future is not None:
+            mem_prior_caches = _mem_future.result()
+            _mem_future = None
+
         # Infer "task" from attributes of environments.
         # TODO: works with SyncVectorEnv but not AsyncVectorEnv
         observation = add_envs_task(env, observation)
         observation = preprocessor(observation)
+
+        # Build Mem-guided starting noise and pass to policy.
+        # noise = alpha * retrieved_action_prior + (1-alpha) * N(0,1)
+        # alpha is determined by the noise curve and retrieval similarity.
+        mem_noise = None
+        if mem_retriever is not None and mem_prior_caches is not None:
+            try:
+                mem_noise = mem_retriever.build_noise_batch(
+                    mem_prior_caches, step=step, chunk_size=_mem_chunk_size
+                )
+            except Exception:
+                mem_noise = None
+
         with torch.inference_mode():
-            action = policy.select_action(observation)
+            if policy_lock is not None:
+                with policy_lock:
+                    action = policy.select_action(observation, noise=mem_noise)
+            else:
+                action = policy.select_action(observation, noise=mem_noise)
         action = postprocessor(action)
 
         # Convert to CPU / numpy.
@@ -239,6 +279,8 @@ def eval_policy(
     videos_dir: Path | None = None,
     return_episode_data: bool = False,
     start_seed: int | None = None,
+    policy_lock=None,
+    mem_retriever=None,  # MemRetrieverForEval | None
 ) -> dict:
     """
     Args:
@@ -317,6 +359,8 @@ def eval_policy(
             seeds=list(seeds) if seeds else None,
             return_observations=return_episode_data,
             render_callback=render_frame if max_episodes_rendered > 0 else None,
+            policy_lock=policy_lock,
+            mem_retriever=mem_retriever,
         )
 
         # Figure out where in each rollout sequence the first done condition was encountered (results after
@@ -477,6 +521,13 @@ def _compile_episode_data(
 def eval_main(cfg: EvalPipelineConfig):
     logging.info(pformat(asdict(cfg)))
 
+    logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
+
+    # Create envs before CUDA init so AsyncVectorEnv workers fork without CUDA state,
+    # which prevents EGL offscreen framebuffer failures (error 0x8cdd) on headless servers.
+    logging.info("Making environment.")
+    envs = make_env(cfg.env, n_envs=cfg.eval.batch_size, use_async_envs=cfg.eval.use_async_envs)
+
     # Check device is available
     device = get_safe_torch_device(cfg.policy.device, log=True)
 
@@ -484,10 +535,25 @@ def eval_main(cfg: EvalPipelineConfig):
     torch.backends.cuda.matmul.allow_tf32 = True
     set_seed(cfg.seed)
 
-    logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
-
-    logging.info("Making environment.")
-    envs = make_env(cfg.env, n_envs=cfg.eval.batch_size, use_async_envs=cfg.eval.use_async_envs)
+    # Initialise Mem retriever if configured (optional; eval works without it).
+    mem_retriever = None
+    if cfg.mem.index_path and cfg.mem.retrieval_prior_path:
+        try:
+            from lerobot.envs.mem_retriever import MemRetrieverForEval
+            mem_retriever = MemRetrieverForEval.from_paths(
+                memory_index_path=cfg.mem.index_path,
+                retrieval_prior_path=cfg.mem.retrieval_prior_path,
+                normalizer_path=cfg.mem.normalizer_path or cfg.policy.pretrained_path,
+                noise_curve_path=cfg.mem.noise_curve_path or cfg.policy.pretrained_path,
+                action_horizon=cfg.mem.action_horizon,
+                top_k=cfg.mem.top_k,
+                candidate_limit=cfg.mem.candidate_limit,
+                device=str(device),
+            )
+            logging.info("Mem retriever initialised.")
+        except Exception as _e:
+            logging.warning(f"Mem retriever init failed, running without: {_e}")
+            mem_retriever = None
 
     logging.info("Making policy.")
 
@@ -514,6 +580,7 @@ def eval_main(cfg: EvalPipelineConfig):
             videos_dir=Path(cfg.output_dir) / "videos",
             start_seed=cfg.seed,
             max_parallel_tasks=cfg.env.max_parallel_tasks,
+            mem_retriever=mem_retriever,
         )
         print("Overall Aggregated Metrics:")
         print(info["overall"])
@@ -554,6 +621,8 @@ def eval_one(
     videos_dir: Path | None,
     return_episode_data: bool,
     start_seed: int | None,
+    policy_lock=None,
+    mem_retriever=None,  # MemRetrieverForEval | None
 ) -> TaskMetrics:
     """Evaluates one task_id of one suite using the provided vec env."""
 
@@ -569,6 +638,8 @@ def eval_one(
         videos_dir=task_videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
+        policy_lock=policy_lock,
+        mem_retriever=mem_retriever,
     )
 
     per_episode = task_result["per_episode"]
@@ -593,6 +664,8 @@ def run_one(
     videos_dir: Path | None,
     return_episode_data: bool,
     start_seed: int | None,
+    policy_lock=None,
+    mem_retriever=None,
 ):
     """
     Run eval_one for a single (task_group, task_id, env).
@@ -615,6 +688,8 @@ def run_one(
         videos_dir=task_videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
+        policy_lock=policy_lock,
+        mem_retriever=mem_retriever,
     )
     # ensure we always provide video_paths key to simplify accumulation
     if max_episodes_rendered > 0:
@@ -634,6 +709,7 @@ def eval_policy_all(
     return_episode_data: bool = False,
     start_seed: int | None = None,
     max_parallel_tasks: int = 1,
+    mem_retriever=None,
 ) -> dict:
     """
     Evaluate a nested `envs` dict: {task_group: {task_id: vec_env}}.
@@ -687,6 +763,7 @@ def eval_policy_all(
         videos_dir=videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
+        mem_retriever=mem_retriever,
     )
 
     if max_parallel_tasks <= 1:
@@ -697,11 +774,29 @@ def eval_policy_all(
             _accumulate_to(tg, metrics)
             per_task_infos.append({"task_group": tg, "task_id": tid, "metrics": metrics})
     else:
-        # threaded path: submit all tasks, consume completions on main thread and accumulate there
+        # threaded path: shared policy protected by a lock instead of deepcopy.
+        # deepcopy(policy) creates one full GPU copy per task → OOM with 10 tasks.
+        # A lock serialises GPU inference (select_action) while CPU env simulation
+        # runs in parallel across threads – net speedup is still significant.
+        import threading
+        policy_lock = threading.Lock()
         with cf.ThreadPoolExecutor(max_workers=max_parallel_tasks) as executor:
             fut2meta = {}
             for task_group, task_id, env in tasks:
-                fut = executor.submit(task_runner, task_group, task_id, env)
+                thread_runner = partial(
+                    run_one,
+                    policy=policy,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    n_episodes=n_episodes,
+                    max_episodes_rendered=max_episodes_rendered,
+                    videos_dir=videos_dir,
+                    return_episode_data=return_episode_data,
+                    start_seed=start_seed,
+                    policy_lock=policy_lock,
+                    mem_retriever=mem_retriever,
+                )
+                fut = executor.submit(thread_runner, task_group, task_id, env)
                 fut2meta[fut] = (task_group, task_id)
             for fut in cf.as_completed(fut2meta):
                 tg, tid, metrics = fut.result()

@@ -290,9 +290,16 @@ class LiberoEnv(EnvConfig):
         else:
             raise ValueError(f"Unsupported obs_type: {self.obs_type}")
 
+    # Comma-separated task indices to evaluate (e.g. "0,1,2,3,4").
+    # Empty string (default) means all tasks in the suite.
+    task_ids: str = ""
+
     @property
     def gym_kwargs(self) -> dict:
-        return {
+        result: dict = {
             "obs_type": self.obs_type,
             "render_mode": self.render_mode,
         }
+        if self.task_ids:
+            result["task_ids"] = [int(t.strip()) for t in self.task_ids.split(",") if t.strip()]
+        return result

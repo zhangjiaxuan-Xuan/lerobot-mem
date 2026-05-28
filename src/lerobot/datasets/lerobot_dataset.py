@@ -65,6 +65,7 @@ from lerobot.datasets.utils import (
     update_chunk_file_indices,
     validate_episode_buffer,
     validate_frame,
+    write_episodes,
     write_info,
     write_json,
     write_stats,
@@ -111,7 +112,10 @@ class LeRobotDatasetMetadata:
         self.info = load_info(self.root)
         check_version_compatibility(self.repo_id, self._version, CODEBASE_VERSION)
         self.tasks = load_tasks(self.root)
-        self.episodes = load_episodes(self.root)
+        try:
+            self.episodes = load_episodes(self.root)
+        except (FileNotFoundError, NotADirectoryError):
+            self.episodes = None
         self.stats = load_stats(self.root)
 
     def pull_from_repo(
@@ -624,6 +628,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
             self.download(download_videos)
             self.hf_dataset = self.load_hf_dataset()
 
+        # If episodes metadata was missing from the repo, generate it now from data files.
+        # Both torchrun processes may enter here simultaneously; _generate_and_save_episodes
+        # writes atomically (rename) so concurrent calls are safe — the second one is a no-op.
+        if self.meta.episodes is None:
+            self._generate_and_save_episodes()
+            self.meta.episodes = load_episodes(self.meta.root)
+
         # Setup delta_indices
         if self.delta_timestamps is not None:
             check_delta_timestamps(self.delta_timestamps, self.fps, self.tolerance_s)
@@ -698,6 +709,59 @@ class LeRobotDataset(torch.utils.data.Dataset):
             ignore_patterns=ignore_patterns,
         )
 
+    def _generate_and_save_episodes(self) -> None:
+        """Generate episodes metadata from downloaded data parquet files and save to disk.
+
+        Called when the HF repo doesn't include meta/episodes/ parquet files.
+        Reads only the scalar index columns from each data file to keep memory usage low.
+        """
+        import pyarrow.parquet as pq
+
+        data_dir = self.root / "data"
+        paths = sorted(data_dir.glob("*/*.parquet"))
+        if not paths:
+            raise FileNotFoundError(
+                f"No data parquet files found in {data_dir}; cannot generate episodes metadata."
+            )
+
+        logging.info(f"Generating episodes metadata from {len(paths)} data parquet file(s)...")
+
+        episode_records: dict[int, dict] = {}
+        for path in paths:
+            chunk_idx = int(path.parent.name.split("-")[1])
+            file_idx = int(path.stem.split("-")[1])
+
+            table = pq.read_table(str(path), columns=["episode_index", "index", "task_index"])
+            df = table.to_pandas()
+
+            for ep_idx_raw, ep_df in df.groupby("episode_index"):
+                ep_idx = int(ep_idx_raw)
+                task_idx = int(ep_df["task_index"].iloc[0])
+                task_name = self.meta.tasks.iloc[task_idx].name
+                from_idx = int(ep_df["index"].min())
+                to_idx = int(ep_df["index"].max()) + 1
+
+                if ep_idx not in episode_records:
+                    episode_records[ep_idx] = {
+                        "episode_index": ep_idx,
+                        "tasks": [task_name],
+                        "length": len(ep_df),
+                        "dataset_from_index": from_idx,
+                        "dataset_to_index": to_idx,
+                        "data/chunk_index": chunk_idx,
+                        "data/file_index": file_idx,
+                    }
+                else:
+                    rec = episode_records[ep_idx]
+                    rec["dataset_from_index"] = min(rec["dataset_from_index"], from_idx)
+                    rec["dataset_to_index"] = max(rec["dataset_to_index"], to_idx)
+                    rec["length"] = rec["dataset_to_index"] - rec["dataset_from_index"]
+
+        records = [episode_records[k] for k in sorted(episode_records)]
+        ep_dataset = datasets.Dataset.from_list(records)
+        write_episodes(ep_dataset, self.meta.root)
+        logging.info(f"Saved episodes metadata for {len(records)} episodes.")
+
     def download(self, download_videos: bool = True) -> None:
         """Downloads the dataset from the given 'repo_id' at the provided version. If 'episodes' is given, this
         will only download those episodes (selected by their episode_index). If 'episodes' is None, the whole
@@ -708,7 +772,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # https://huggingface.co/docs/huggingface_hub/en/guides/download#faster-downloads
         ignore_patterns = None if download_videos else "videos/"
         files = None
-        if self.episodes is not None:
+        if self.episodes is not None and self.meta.episodes is not None:
             files = self.get_episodes_file_paths()
         self.pull_from_repo(allow_patterns=files, ignore_patterns=ignore_patterns)
 
@@ -738,7 +802,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if self.hf_dataset is None or len(self.hf_dataset) == 0:
             return False
 
-        # Get available episode indices from cached dataset
+        # Fast path: when all episodes are requested, compare total frame count
+        # against metadata instead of scanning every row's episode_index.
+        if self.episodes is None:
+            return len(self.hf_dataset) >= self.meta.total_frames
+
+        # Slow path: specific episodes requested — must verify each one is present.
         available_episodes = {
             ep_idx.item() if isinstance(ep_idx, torch.Tensor) else ep_idx
             for ep_idx in self.hf_dataset["episode_index"]

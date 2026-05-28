@@ -99,7 +99,15 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
                 **kwargs,
             )
         model_id = str(pretrained_name_or_path)
+        # When loading a full checkpoint the VLM sub-model weights come from that
+        # checkpoint, so there is no point downloading them separately first.
+        # Temporarily disable load_vlm_weights so we only build the architecture.
+        _orig_load_vlm = getattr(config, "load_vlm_weights", None)
+        if _orig_load_vlm:
+            config.load_vlm_weights = False
         instance = cls(config, **kwargs)
+        if _orig_load_vlm is not None:
+            config.load_vlm_weights = _orig_load_vlm
         if os.path.isdir(model_id):
             print("Loading weights from local directory")
             model_file = os.path.join(model_id, SAFETENSORS_SINGLE_FILE)

@@ -72,6 +72,26 @@ class SmolVLMWithExpertModel(nn.Module):
         expert_width_multiplier: float = 0.5,
     ):
         super().__init__()
+        import os
+
+        _offline = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+
+        def _local_if_cached(model_id: str) -> dict:
+            """Return local_files_only=True when the model is already in the HF cache."""
+            if _offline:
+                return {"local_files_only": True}
+            try:
+                from huggingface_hub import try_to_load_from_cache
+
+                cached = try_to_load_from_cache(model_id, "config.json")
+                if cached is not None:
+                    return {"local_files_only": True}
+            except Exception:
+                pass
+            return {}
+
+        _local = _local_if_cached(model_id)
+
         if load_vlm_weights:
             print(f"Loading  {model_id} weights ...")
             self.vlm = AutoModelForImageTextToText.from_pretrained(
@@ -79,12 +99,13 @@ class SmolVLMWithExpertModel(nn.Module):
                 device_map="auto",
                 torch_dtype="bfloat16",
                 low_cpu_mem_usage=True,
+                **_local,
             )
             config = self.vlm.config
         else:
-            config = AutoConfig.from_pretrained(model_id)
+            config = AutoConfig.from_pretrained(model_id, **_local)
             self.vlm = SmolVLMForConditionalGeneration(config=config)
-        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.processor = AutoProcessor.from_pretrained(model_id, **_local)
         if num_vlm_layers > 0:
             print(f"Reducing the number of VLM layers to {num_vlm_layers} ...")
             self.get_vlm_model().text_model.layers = self.get_vlm_model().text_model.layers[:num_vlm_layers]

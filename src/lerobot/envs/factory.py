@@ -58,7 +58,15 @@ def make_env(
     if n_envs < 1:
         raise ValueError("`n_envs` must be at least 1")
 
-    env_cls = gym.vector.AsyncVectorEnv if use_async_envs else gym.vector.SyncVectorEnv
+    if use_async_envs:
+        import functools
+        # Use spawn context to avoid inheriting stale EGL_DISPLAY from parent process.
+        # AsyncVectorEnv creates a dummy env in the parent before forking, which sets the
+        # EGL_DISPLAY global; forked workers inherit this invalid handle and fail with
+        # "Offscreen framebuffer is not complete" (error 0x8cdd).
+        env_cls = functools.partial(gym.vector.AsyncVectorEnv, context="spawn")
+    else:
+        env_cls = gym.vector.SyncVectorEnv
 
     if "libero" in cfg.type:
         from lerobot.envs.libero import create_libero_envs

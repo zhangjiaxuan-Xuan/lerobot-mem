@@ -24,6 +24,18 @@ from lerobot.configs.policies import PreTrainedConfig
 
 
 @dataclass
+class MemConfig:
+    """Optional Mem retrieval system configuration for eval-time action prior injection."""
+    index_path: str | None = None          # path to memory_index.jsonl
+    retrieval_prior_path: str | None = None  # path to retrieval_prior.json
+    normalizer_path: str | None = None     # path to checkpoint dir with action normalization stats
+    noise_curve_path: str | None = None    # path to mem_noise_curve.json (from AE checkpoint)
+    action_horizon: int = 50
+    top_k: int = 5
+    candidate_limit: int = 32
+
+
+@dataclass
 class EvalPipelineConfig:
     # Either the repo ID of a model hosted on the Hub or a path to a directory containing weights
     # saved using `Policy.save_pretrained`. If not provided, the policy is initialized from scratch
@@ -31,6 +43,7 @@ class EvalPipelineConfig:
     env: envs.EnvConfig
     eval: EvalConfig = field(default_factory=EvalConfig)
     policy: PreTrainedConfig | None = None
+    mem: MemConfig = field(default_factory=MemConfig)
     output_dir: Path | None = None
     job_name: str | None = None
     seed: int | None = 1000

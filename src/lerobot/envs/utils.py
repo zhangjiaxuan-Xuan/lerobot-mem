@@ -103,7 +103,21 @@ def env_to_policy_features(env_cfg: EnvConfig) -> dict[str, PolicyFeature]:
     return policy_features
 
 
+def _has_sub_env_attr(env: gym.vector.VectorEnv, attr: str) -> bool:
+    """Check whether sub-environments expose `attr` (works for both Sync and AsyncVectorEnv)."""
+    if isinstance(env, gym.vector.AsyncVectorEnv):
+        try:
+            env.call(attr)
+            return True
+        except Exception:
+            return False
+    return hasattr(env.envs[0], attr)
+
+
 def are_all_envs_same_type(env: gym.vector.VectorEnv) -> bool:
+    if isinstance(env, gym.vector.AsyncVectorEnv):
+        # Cannot cheaply inspect sub-env types across process boundary; assume homogeneous.
+        return True
     first_type = type(env.envs[0])  # Get type of first env
     return all(type(e) is first_type for e in env.envs)  # Fast type check
 
@@ -112,7 +126,7 @@ def check_env_attributes_and_types(env: gym.vector.VectorEnv) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("once", UserWarning)  # Apply filter only in this function
 
-        if not (hasattr(env.envs[0], "task_description") and hasattr(env.envs[0], "task")):
+        if not (_has_sub_env_attr(env, "task_description") and _has_sub_env_attr(env, "task")):
             warnings.warn(
                 "The environment does not have 'task_description' and 'task'. Some policies require these features.",
                 UserWarning,
@@ -128,7 +142,7 @@ def check_env_attributes_and_types(env: gym.vector.VectorEnv) -> None:
 
 def add_envs_task(env: gym.vector.VectorEnv, observation: dict[str, Any]) -> dict[str, Any]:
     """Adds task feature to the observation dict with respect to the first environment attribute."""
-    if hasattr(env.envs[0], "task_description"):
+    if _has_sub_env_attr(env, "task_description"):
         task_result = env.call("task_description")
 
         if isinstance(task_result, tuple):
@@ -140,7 +154,7 @@ def add_envs_task(env: gym.vector.VectorEnv, observation: dict[str, Any]) -> dic
             raise TypeError("All items in task_description result must be strings")
 
         observation["task"] = task_result
-    elif hasattr(env.envs[0], "task"):
+    elif _has_sub_env_attr(env, "task"):
         task_result = env.call("task")
 
         if isinstance(task_result, tuple):
