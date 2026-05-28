@@ -260,7 +260,6 @@ class MemRetrieverForEval:
 
         Returns [n_envs, chunk_size, action_dim] tensor on self._device.
         """
-        n_envs = len(prior_caches)
         action_dim = self._mean.shape[0]
         noises = []
 
